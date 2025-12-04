@@ -1,0 +1,2 @@
+ansible-playbook -i localhost, -c local kvm_cockpit_setup.yml --ask-become-pass
+

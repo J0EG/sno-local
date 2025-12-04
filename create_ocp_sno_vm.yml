@@ -1,0 +1,181 @@
+---
+- name: Create ocp-sno KVM virtual machine
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  collections:
+    - community.libvirt
+
+  vars:
+    # VM basics
+    vm_name: ocp-sno
+    vm_memory_gb: 32        # 32 GiB RAM
+    vm_vcpus: 16            # 16 vCPUs
+
+    # Disk settings
+    vm_disk_dir: /var/lib/libvirt/images
+    vm_disk1_name: ocp-sno-d1.img
+    vm_disk2_name: ocp-sno-d2.img
+
+    # Sizes for the disks (edit as needed)
+    vm_disk1_size: 500G
+    vm_disk2_size: 500G
+
+    # Bridge to use for networking
+    vm_bridge_name: br0
+
+    # MAC addresses for the two NICs
+    vm_nic1_mac: "52:54:00:bd:d2:80"
+    vm_nic2_mac: "52:54:00:bd:d2:81"
+
+  tasks:
+    - name: Ensure qemu-img is available
+      ansible.builtin.package:
+        name: qemu-img
+        state: present
+
+    - name: Ensure libvirt is installed and running
+      ansible.builtin.package:
+        name:
+          - libvirt
+          - qemu-kvm
+        state: present
+
+    - name: Ensure libvirtd service is started and enabled
+      ansible.builtin.service:
+        name: libvirtd
+        state: started
+        enabled: true
+
+    - name: Ensure VM disk directory exists
+      ansible.builtin.file:
+        path: "{{ vm_disk_dir }}"
+        state: directory
+        mode: "0755"
+
+    # --- Create thin-provisioned raw disks (sparse raw files via qemu-img) ---
+
+    - name: Create primary disk ocp-sno-d1 (raw, thin/sparse)
+      ansible.builtin.command:
+        cmd: >
+          qemu-img create -f raw
+          "{{ vm_disk_dir }}/{{ vm_disk1_name }}"
+          "{{ vm_disk1_size }}"
+      args:
+        creates: "{{ vm_disk_dir }}/{{ vm_disk1_name }}"
+
+    - name: Create secondary disk ocp-sno-d2 (raw, thin/sparse)
+      ansible.builtin.command:
+        cmd: >
+          qemu-img create -f raw
+          "{{ vm_disk_dir }}/{{ vm_disk2_name }}"
+          "{{ vm_disk2_size }}"
+      args:
+        creates: "{{ vm_disk_dir }}/{{ vm_disk2_name }}"
+
+    # --- Sanity check: ensure the bridge exists on the host ---
+
+    - name: Check that bridge {{ vm_bridge_name }} exists
+      ansible.builtin.command:
+        cmd: ip link show "{{ vm_bridge_name }}"
+      register: bridge_check
+      changed_when: false
+      failed_when: bridge_check.rc != 0
+
+    # --- Build the libvirt domain XML for the VM ---
+
+    - name: Build domain XML for {{ vm_name }}
+      ansible.builtin.set_fact:
+        vm_domain_xml: |
+          <domain type='kvm'>
+            <name>{{ vm_name }}</name>
+            <memory unit='GiB'>{{ vm_memory_gb }}</memory>
+            <currentMemory unit='GiB'>{{ vm_memory_gb }}</currentMemory>
+            <vcpu placement='static'>{{ vm_vcpus }}</vcpu>
+
+            <os>
+              <type arch='x86_64' machine='q35'>hvm</type>
+              <boot dev='hd'/>
+            </os>
+
+            <cpu mode='host-passthrough'/>
+
+            <features>
+              <acpi/>
+              <apic/>
+              <pae/>
+            </features>
+
+            <clock offset='utc'/>
+            <on_poweroff>destroy</on_poweroff>
+            <on_reboot>restart</on_reboot>
+            <on_crash>destroy</on_crash>
+
+            <devices>
+              <!-- Primary disk: ocp-sno-d1 -->
+              <disk type='file' device='disk'>
+                <driver name='qemu' type='raw' cache='none'/>
+                <source file='{{ vm_disk_dir }}/{{ vm_disk1_name }}'/>
+                <target dev='vda' bus='virtio'/>
+              </disk>
+
+              <!-- Secondary disk: ocp-sno-d2 -->
+              <disk type='file' device='disk'>
+                <driver name='qemu' type='raw' cache='none'/>
+                <source file='{{ vm_disk_dir }}/{{ vm_disk2_name }}'/>
+                <target dev='vdb' bus='virtio'/>
+              </disk>
+
+              <!-- NIC 1 on bridge br0 -->
+              <interface type='bridge'>
+                <mac address='{{ vm_nic1_mac }}'/>
+                <source bridge='{{ vm_bridge_name }}'/>
+                <model type='virtio'/>
+              </interface>
+
+              <!-- NIC 2 on bridge br0 -->
+              <interface type='bridge'>
+                <mac address='{{ vm_nic2_mac }}'/>
+                <source bridge='{{ vm_bridge_name }}'/>
+                <model type='virtio'/>
+              </interface>
+
+              <console type='pty'>
+                <target type='serial' port='0'/>
+              </console>
+
+              <graphics type='vnc' autoport='yes' listen='0.0.0.0'/>
+              <video>
+                <model type='qxl' vram='65536' heads='1'/>
+              </video>
+            </devices>
+          </domain>
+
+    # --- Define the VM in libvirt (idempotent-ish) ---
+
+    - name: Check if {{ vm_name }} already exists
+      community.libvirt.virt:
+        command: list_vms
+      register: libvirt_vms
+
+    - name: Define VM {{ vm_name }} if not already defined
+      community.libvirt.virt:
+        command: define
+        xml: "{{ vm_domain_xml }}"
+      when: vm_name not in libvirt_vms.list_vms
+
+    # Optional: ensure the VM is defined but powered off (a "shell" VM)
+    - name: Ensure {{ vm_name }} is defined and powered off
+      community.libvirt.virt:
+        name: "{{ vm_name }}"
+        state: shutdown
+      ignore_errors: true  # safe if never started yet
+
+    # Optional: set autostart if you want the VM to boot with the host
+    # - name: Enable autostart for {{ vm_name }}
+    #   community.libvirt.virt:
+    #     name: "{{ vm_name }}"
+    #     autostart: true
+

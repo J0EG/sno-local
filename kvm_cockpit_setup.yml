@@ -1,0 +1,168 @@
+---
+- name: Prepare host for KVM + virt-manager + Cockpit
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    # Use the real user who launched Ansible, not just the escalation user:
+    # - If run via "sudo ansible-playbook", use $SUDO_USER
+    # - Otherwise, fall back to ansible_user_id
+    kvm_primary_user: "{{ ansible_env.SUDO_USER | default(ansible_user_id) }}"
+
+
+    virt_packages:
+      - qemu-kvm
+      - libvirt
+      - libvirt-daemon
+      - libvirt-daemon-config-network
+      - libvirt-daemon-kvm
+      - virt-install
+      - virt-manager
+      - cockpit
+      - cockpit-machines
+      - bridge-utils
+      - virt-viewer
+
+  tasks:
+    - name: Ensure this is a Red Hat family system (RHEL / Fedora / CentOS / Rocky / Alma)
+      assert:
+        that:
+          - ansible_facts['os_family'] == "RedHat"
+        fail_msg: "This playbook only supports Red Hat family systems (RHEL/Fedora/etc)."
+        success_msg: "Red Hat family OS detected."
+
+    - name: Install virtualization and Cockpit packages
+      package:
+        name: "{{ virt_packages }}"
+        state: present
+
+    # --- Enable nested virtualization (Intel & AMD) ---
+
+    - name: Configure nested virtualization for KVM (Intel & AMD) persistently
+      copy:
+        dest: /etc/modprobe.d/kvm_nested.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Enable nested virtualization for Intel and AMD KVM
+          options kvm_intel nested=1
+          options kvm_amd nested=1
+
+    - name: Try to load kvm_intel with nested virt (safe to ignore if not Intel)
+      command: modprobe kvm_intel nested=1
+      register: modprobe_intel
+      failed_when: false
+      changed_when: modprobe_intel.rc == 0
+
+    - name: Try to load kvm_amd with nested virt (safe to ignore if not AMD)
+      command: modprobe kvm_amd nested=1
+      register: modprobe_amd
+      failed_when: false
+      changed_when: modprobe_amd.rc == 0
+
+    - name: Check Intel nested parameter (if present)
+      stat:
+        path: /sys/module/kvm_intel/parameters/nested
+      register: intel_nested_param
+
+    - name: Show Intel nested parameter value
+      command: cat /sys/module/kvm_intel/parameters/nested
+      register: intel_nested_value
+      when: intel_nested_param.stat.exists
+      changed_when: false
+
+    - name: Debug Intel nested status
+      debug:
+        msg: "Intel nested virtualization currently: {{ intel_nested_value.stdout }}"
+      when: intel_nested_param.stat.exists
+
+    - name: Check AMD nested parameter (if present)
+      stat:
+        path: /sys/module/kvm_amd/parameters/nested
+      register: amd_nested_param
+
+    - name: Show AMD nested parameter value
+      command: cat /sys/module/kvm_amd/parameters/nested
+      register: amd_nested_value
+      when: amd_nested_param.stat.exists
+      changed_when: false
+
+    - name: Debug AMD nested status
+      debug:
+        msg: "AMD nested virtualization currently: {{ amd_nested_value.stdout }}"
+      when: amd_nested_param.stat.exists
+
+    # --- Enable and start services ---
+
+    - name: Enable and start libvirtd
+      service:
+        name: libvirtd
+        state: started
+        enabled: true
+
+    - name: Enable and start Cockpit (socket-activated)
+      service:
+        name: cockpit.socket
+        state: started
+        enabled: true
+
+    # Optional but nice-to-have: open Cockpit port in firewalld if it’s running
+    - name: Check if firewalld is running
+      service:
+        name: firewalld
+        state: started
+      register: firewalld_service
+      failed_when: false
+      changed_when: false
+
+    - name: Open Cockpit port in firewalld (9090/tcp)
+      firewalld:
+        service: cockpit
+        permanent: true
+        state: enabled
+        immediate: true
+      when: firewalld_service.status is defined and firewalld_service.status.ActiveState == "active"
+
+    # --- Give your user passwordless access to libvirt (for virt-manager) ---
+
+    - name: Ensure libvirt group exists
+      group:
+        name: libvirt
+        state: present
+
+    - name: Ensure kvm group exists
+      group:
+        name: kvm
+        state: present
+
+    - name: Add {{ kvm_primary_user }} to libvirt and kvm groups
+      user:
+        name: "{{ kvm_primary_user }}"
+        groups:
+          - libvirt
+          - kvm
+        append: true
+
+    - name: Allow libvirt group to manage VMs without auth via polkit
+      copy:
+        dest: /etc/polkit-1/rules.d/49-libvirt-passwordless.rules
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          polkit.addRule(function(action, subject) {
+              if (action.id && action.id.indexOf("org.libvirt") == 0 &&
+                  subject.isInGroup("libvirt")) {
+                  return polkit.Result.YES;
+              }
+          });
+
+    - name: Show note about re-login for group membership
+      debug:
+        msg: >
+          User {{ kvm_primary_user }} has been added to libvirt and kvm groups.
+          You must log out and log back in (or reboot) for group membership to take effect.
+

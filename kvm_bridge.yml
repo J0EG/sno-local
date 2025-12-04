@@ -1,0 +1,108 @@
+---
+- name: Configure bridge networking for KVM host
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  collections:
+    - community.general
+
+  vars:
+    # Name of the bridge to create
+    bridge_name: br0
+
+    # Physical NIC that currently has network connectivity.
+    # Default: the interface that holds the default route.
+    bridge_parent: "{{ ansible_default_ipv4.interface }}"
+
+  tasks:
+    - name: Assert we are on a Red Hat family OS
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == "RedHat"
+        fail_msg: "This playbook currently only supports RHEL/Fedora-like systems using NetworkManager."
+        success_msg: "Red Hat family OS detected."
+
+    - name: Ensure NetworkManager is installed
+      ansible.builtin.package:
+        name: NetworkManager
+        state: present
+
+    - name: Ensure NetworkManager is running and enabled
+      ansible.builtin.service:
+        name: NetworkManager
+        state: started
+        enabled: true
+
+    - name: Debug which parent interface will be bridged
+      ansible.builtin.debug:
+        msg: "Using {{ bridge_parent }} as the physical uplink for bridge {{ bridge_name }}"
+
+    # --- Create the bridge connection (DHCP on the bridge) ---
+
+    - name: Create/ensure bridge connection exists (DHCP)
+      community.general.nmcli:
+        conn_name: "{{ bridge_name }}"
+        ifname: "{{ bridge_name }}"
+        type: bridge
+        autoconnect: yes
+        method4: auto       # IPv4 via DHCP
+        method6: ignore     # disable IPv6 here (adjust if you want v6)
+        state: present
+
+    # --- Create a proper bridge-slave connection for the physical NIC ---
+
+    - name: Create/ensure bridge slave connection for {{ bridge_parent }}
+      community.general.nmcli:
+        conn_name: "{{ bridge_name }}-{{ bridge_parent }}-slave"
+        ifname: "{{ bridge_parent }}"
+        type: bridge-slave
+        master: "{{ bridge_name }}"
+        autoconnect: yes
+        state: present
+
+    # Optional: bring down any other *active* connection on the parent interface
+    # so that the bridge can take over cleanly.
+    - name: Find active connection on {{ bridge_parent }}
+      ansible.builtin.command:
+        cmd: nmcli -t -f NAME,DEVICE connection show --active
+      register: nmcli_active
+      changed_when: false
+
+    - name: Deactivate previous active connection on {{ bridge_parent }} (if any)
+      ansible.builtin.shell: >
+        nmcli connection down "{{ item.split(':')[0] }}"
+      loop: "{{ nmcli_active.stdout_lines | default([]) }}"
+      when: item.split(':')|length == 2 and item.split(':')[1] == bridge_parent
+      changed_when: true
+
+    # --- Bring up the new bridge + slave ---
+
+    - name: Bring up bridge {{ bridge_name }}
+      community.general.nmcli:
+        conn_name: "{{ bridge_name }}"
+        state: up
+
+    - name: Bring up slave {{ bridge_name }}-{{ bridge_parent }}-slave
+      community.general.nmcli:
+        conn_name: "{{ bridge_name }}-{{ bridge_parent }}-slave"
+        state: up
+
+    - name: Show resulting IP configuration on bridge
+      ansible.builtin.command:
+        cmd: ip addr show dev "{{ bridge_name }}"
+      register: bridge_ip
+      changed_when: false
+
+    - name: Debug resulting bridge IP
+      ansible.builtin.debug:
+        msg: "{{ bridge_ip.stdout }}"
+
+    - name: Final note
+      ansible.builtin.debug:
+        msg: >
+          Bridge {{ bridge_name }} is configured on {{ bridge_parent }}.
+          Attach your KVM/libvirt/virt-manager VMs to bridge '{{ bridge_name }}'
+          so they receive IP addresses from the same LAN as the hypervisor.
+
